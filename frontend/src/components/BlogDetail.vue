@@ -47,45 +47,74 @@ const renderedContent = computed(() => {
   
   let content = blog.value.content
   
-  // 先处理 [[url]] 格式，避免被转义
+  // 先将内容按 [[url]] 分割
   const pattern = /\[\[([^\]]+)\]\]/g
-  const imagePlaceholders: string[] = []
+  const parts: Array<{ type: 'text' | 'image', content: string, url?: string }> = []
+  let lastIndex = 0
+  let match
   
-  content = content.replace(pattern, (match, url) => {
-    const placeholder = `__IMAGE_PLACEHOLDER_${imagePlaceholders.length}__`
-    const escapedUrl = escapeHtml(url)
-    const proxyUrl = getImageProxyUrl(url)
-    const escapedProxyUrl = escapeHtml(proxyUrl)
+  // 找到所有 [[url]] 的位置
+  const matches: Array<{ start: number, end: number, url: string }> = []
+  while ((match = pattern.exec(content)) !== null) {
+    matches.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      url: match[1]
+    })
+  }
+  
+  // 按顺序处理文本和图片
+  for (let i = 0; i <= matches.length; i++) {
+    const matchStart = i === 0 ? 0 : matches[i - 1].end
+    const matchEnd = i < matches.length ? matches[i].start : content.length
     
-    const placeholderId = `img-placeholder-${imagePlaceholders.length}`
-    imagePlaceholders.push(`<span class="inline-image-wrapper" data-url="${escapedUrl}" data-proxy-url="${escapedProxyUrl}" id="${placeholderId}" title="${escapedUrl}">
-      <img 
-        src="${escapedProxyUrl}" 
-        alt="图片" 
-        class="inline-image-inline"
-        onload="this.parentElement.classList.add('image-loaded')"
-        onerror="loadAsText(this.parentElement)"
-      />
-    </span>`)
-    return placeholder
-  })
+    // 添加文本部分
+    if (matchStart < matchEnd) {
+      const text = content.substring(matchStart, matchEnd)
+      if (text) {
+        parts.push({ type: 'text', content: text })
+      }
+    }
+    
+    // 添加图片部分
+    if (i < matches.length) {
+      parts.push({ type: 'image', content: '', url: matches[i].url })
+    }
+  }
   
-  // 转义剩余的HTML，防止XSS
-  content = escapeHtml(content)
-  
-  // 恢复图片占位符
-  imagePlaceholders.forEach((html, index) => {
-    content = content.replace(`__IMAGE_PLACEHOLDER_${index}__`, html)
-  })
-  
-  // 将换行符转换为 <br>
-  content = content.replace(/\n/g, '<br>')
+  // 构建HTML
+  let html = ''
+  for (const part of parts) {
+    if (part.type === 'text') {
+      // 转义文本内容
+      const escapedText = escapeHtml(part.content)
+      // 将换行符转换为 <br>
+      const withBreaks = escapedText.replace(/\n/g, '<br>')
+      html += withBreaks
+    } else if (part.type === 'image' && part.url) {
+      // 生成图片HTML
+      const escapedUrl = escapeHtml(part.url)
+      const proxyUrl = getImageProxyUrl(part.url)
+      const escapedProxyUrl = escapeHtml(proxyUrl)
+      
+      html += `<span class="inline-image-wrapper" data-url="${escapedUrl}" data-proxy-url="${escapedProxyUrl}" title="${escapedUrl}">
+        <img 
+          src="${escapedProxyUrl}" 
+          alt="图片" 
+          class="inline-image-inline"
+          loading="lazy"
+          onload="this.parentElement.classList.add('image-loaded'); this.onerror=null; adjustImageSize(this);"
+          onerror="if(window.loadAsText){window.loadAsText(this.parentElement);}else{setTimeout(function(){if(window.loadAsText)window.loadAsText(this.parentElement);}.bind(this),100);}"
+        />
+      </span>`
+    }
+  }
   
   // 将连续多个 <br> 转换为段落
-  content = content.replace(/(<br>){2,}/g, '</p><p>')
-  content = '<p>' + content + '</p>'
+  html = html.replace(/(<br>){3,}/g, '</p><p>')
+  html = '<p>' + html + '</p>'
   
-  return content
+  return html
 })
 
 // 转义HTML的辅助函数（需要在全局作用域可用）
@@ -133,9 +162,31 @@ const loadAsText = async (element: HTMLElement) => {
   }
 }
 
+// 调整图片大小的函数
+const adjustImageSize = (img: HTMLImageElement) => {
+  const wrapper = img.parentElement as HTMLElement
+  if (!wrapper) return
+  
+  // 如果图片实际尺寸较大，调整为块级显示
+  const naturalWidth = img.naturalWidth
+  const naturalHeight = img.naturalHeight
+  const maxInlineWidth = 300
+  const maxInlineHeight = 100
+  
+  if (naturalWidth > maxInlineWidth || naturalHeight > maxInlineHeight) {
+    wrapper.classList.add('image-large')
+    img.style.maxWidth = '100%'
+    img.style.maxHeight = '500px'
+    img.style.width = 'auto'
+    img.style.height = 'auto'
+  }
+}
+
 // 在全局作用域暴露函数，供内联事件处理使用
+// 立即暴露函数，不等待组件挂载
 if (typeof window !== 'undefined') {
   (window as any).loadAsText = loadAsText
+  ;(window as any).adjustImageSize = adjustImageSize
 }
 
 const fetchBlog = async () => {
@@ -172,6 +223,10 @@ const formatDate = (dateString: string): string => {
 }
 
 onMounted(() => {
+  // 确保全局函数在组件挂载时可用
+  if (typeof window !== 'undefined') {
+    (window as any).loadAsText = loadAsText
+  }
   fetchBlog()
 })
 </script>
@@ -239,6 +294,8 @@ onMounted(() => {
   border-radius: 4px;
   padding: 2px;
   transition: border-color 0.2s;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .inline-image-wrapper:hover {
@@ -247,22 +304,56 @@ onMounted(() => {
 }
 
 .inline-image-inline {
-  max-height: 1.2em;
-  max-width: 200px;
+  max-height: 2em;
+  max-width: min(300px, 100%);
+  width: auto;
+  height: auto;
   vertical-align: middle;
   display: inline-block;
   object-fit: contain;
   border-radius: 2px;
   background: white;
+  box-sizing: border-box;
 }
 
-/* 图片加载成功后，如果图片较高则显示为块级 */
+/* 如果图片很大，自动显示为块级元素 */
 .inline-image-wrapper.image-loaded {
   display: inline-block;
 }
 
 .inline-image-wrapper.image-loaded img {
-  max-height: 1.2em;
+  max-height: 2em;
+}
+
+/* 当图片宽度超过容器时，显示为块级 */
+@media (max-width: 768px) {
+  .inline-image-inline {
+    max-width: 100%;
+    max-height: 300px;
+  }
+  
+  .inline-image-wrapper {
+    display: block;
+    margin: 0.5rem 0;
+    text-align: center;
+  }
+}
+
+/* 大图片自动适应：如果图片很大，显示为块级 */
+.inline-image-wrapper.image-large {
+  display: block !important;
+  margin: 1rem 0 !important;
+  text-align: center;
+  max-width: 100%;
+}
+
+.inline-image-wrapper.image-large .inline-image-inline {
+  max-width: 100% !important;
+  max-height: 500px !important;
+  width: auto;
+  height: auto;
+  display: block;
+  margin: 0 auto;
 }
 
 /* 如果图片加载失败，显示响应内容 */

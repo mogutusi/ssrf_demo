@@ -98,9 +98,24 @@ async def proxy_image(url: str):
     """
     try:
         # 漏洞：直接请求用户提供的URL，没有检查是否为内网地址
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             response = await client.get(url)
             content_type = response.headers.get("content-type", "application/octet-stream")
+            
+            # 如果是图片类型，确保正确设置content-type
+            if not content_type.startswith("image/"):
+                # 尝试根据URL或响应内容推断图片类型
+                if content_type == "application/octet-stream" or not content_type:
+                    # 检查响应内容的魔术字节来判断图片类型
+                    content_bytes = response.content[:10]
+                    if content_bytes.startswith(b'\xff\xd8\xff'):
+                        content_type = "image/jpeg"
+                    elif content_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+                        content_type = "image/png"
+                    elif content_bytes.startswith(b'GIF87a') or content_bytes.startswith(b'GIF89a'):
+                        content_type = "image/gif"
+                    elif content_bytes.startswith(b'RIFF') and b'WEBP' in content_bytes:
+                        content_type = "image/webp"
             
             # 返回响应内容
             return Response(
@@ -108,7 +123,8 @@ async def proxy_image(url: str):
                 media_type=content_type,
                 headers={
                     "X-Requested-URL": url,
-                    "X-Status-Code": str(response.status_code)
+                    "X-Status-Code": str(response.status_code),
+                    "Cache-Control": "public, max-age=3600"
                 }
             )
     except httpx.TimeoutException:
